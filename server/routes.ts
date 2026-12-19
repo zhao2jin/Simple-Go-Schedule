@@ -51,6 +51,18 @@ function getLineForRoute(origin: string, destination: string): string | undefine
   return undefined;
 }
 
+function getMinuteKey(timeString: string): string {
+  const fullMatch = timeString.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  if (fullMatch) {
+    return `${fullMatch[1]}-${fullMatch[2]}-${fullMatch[3]}-${fullMatch[4]}-${fullMatch[5]}`;
+  }
+  const timeMatch = timeString.match(/(\d{2}):(\d{2})/);
+  if (timeMatch) {
+    return `${timeMatch[1]}-${timeMatch[2]}`;
+  }
+  return timeString.trim();
+}
+
 export async function registerRoutes(app: Express): Promise<Server> {
   const apiKey = process.env.METROLINX_API_KEY;
 
@@ -148,16 +160,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
           for (const trip of tripArray) {
             if (!trip) continue;
-            const tripNumber = trip.Number || "";
-            if (tripNumbers.has(tripNumber)) continue;
-            tripNumbers.add(tripNumber);
+            const tripNumber = String(trip.Number || "").trim();
+            if (tripNumber && tripNumbers.has(tripNumber)) continue;
+            if (tripNumber) tripNumbers.add(tripNumber);
 
-            const lineCode = trip.Line || "";
-            const lineName = trip.Display || lineCode;
+            const lineCode = String(trip.Line || "").trim();
+            const lineName = String(trip.Display || lineCode).trim();
             const vehicleType = trip.Type === "T" ? "train" : trip.Type === "B" ? "bus" : getVehicleType(lineCode, lineName);
 
-            const departureTime = service.StartTime || "";
-            const arrivalTime = service.EndTime || "";
+            const departureTime = String(service.StartTime || "").trim();
+            const arrivalTime = String(service.EndTime || "").trim();
 
             scheduleDepartures.push({
               tripNumber,
@@ -238,15 +250,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return false;
       });
 
-      // Build real-time map keyed by trip number
+      // Build real-time map keyed by normalized trip number
       const realTimeMap = new Map<string, any>();
       for (const line of filteredRealTime) {
-        realTimeMap.set(line.TripNumber, line);
+        const tripKey = String(line.TripNumber || "").trim();
+        if (tripKey) {
+          realTimeMap.set(tripKey, line);
+        }
       }
 
       // --- 3. Merge: Enrich schedule departures with real-time data ---
       const mergedDepartures = scheduleDepartures.map((dep) => {
-        const realTime = realTimeMap.get(dep.tripNumber);
+        const realTime = dep.tripNumber ? realTimeMap.get(dep.tripNumber) : undefined;
         if (realTime) {
           realTimeMap.delete(dep.tripNumber); // consumed
           return enrichWithRealTime(dep, realTime);
@@ -256,12 +271,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // --- 4. Add NextService-only departures not in schedule ---
       for (const [tripNum, line] of realTimeMap.entries()) {
-        const lineCode = (line.LineCode || "").trim();
-        const lineName = line.LineName || lineCode;
+        const lineCode = String(line.LineCode || "").trim();
+        const lineName = String(line.LineName || lineCode).trim();
         const vehicleType = line.ServiceType === "T" ? "train" : line.ServiceType === "B" ? "bus" : getVehicleType(lineCode, lineName);
 
-        const scheduledTime = line.ScheduledDepartureTime || "";
-        const computedTime = line.ComputedDepartureTime || "";
+        const scheduledTime = String(line.ScheduledDepartureTime || "").trim();
+        const computedTime = String(line.ComputedDepartureTime || "").trim();
         let delayMinutes = 0;
         if (scheduledTime && computedTime && scheduledTime !== computedTime) {
           try {
@@ -282,28 +297,33 @@ export async function registerRoutes(app: Express): Promise<Server> {
           platform: platform || undefined,
           delay: delayMinutes,
           status: isCancelled ? "cancelled" : isDelayed ? "delayed" : "on_time",
-          line: `${lineName}` || `Route ${lineCode}`,
+          line: lineName || `Route ${lineCode}`,
           vehicleType,
           source: "realtime",
         });
       }
 
-      // Deduplicate by departure minute + line
+      // Deduplicate by wall-clock departure minute + vehicleType (timezone-safe)
+      // and merge the richest fields (realtime platform/delay + schedule arrivalTime)
       const deduped = new Map<string, any>();
       for (const dep of mergedDepartures) {
         if (!dep.departureTime) continue;
-        const depDate = new Date(dep.departureTime.replace(" ", "T"));
-        const minuteKey = `${depDate.getFullYear()}-${depDate.getMonth()}-${depDate.getDate()}-${depDate.getHours()}-${depDate.getMinutes()}`;
-        const key = `${minuteKey}_${dep.line}`;
+        const minuteKey = getMinuteKey(dep.departureTime);
+        const key = `${minuteKey}_${dep.vehicleType || "train"}`;
         const existing = deduped.get(key);
         if (!existing) {
           deduped.set(key, dep);
         } else {
           const existingScore = (existing.source === "realtime" ? 2 : 0) + (existing.platform ? 1 : 0);
           const newScore = (dep.source === "realtime" ? 2 : 0) + (dep.platform ? 1 : 0);
-          if (newScore > existingScore) {
-            deduped.set(key, dep);
-          }
+          const [primary, secondary] = newScore > existingScore ? [dep, existing] : [existing, dep];
+          deduped.set(key, {
+            ...secondary,
+            ...primary,
+            platform: primary.platform || secondary.platform,
+            arrivalTime: primary.arrivalTime || secondary.arrivalTime,
+            line: primary.line || secondary.line,
+          });
         }
       }
 
